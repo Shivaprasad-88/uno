@@ -3,3 +3,7 @@
   "description": "A real-time local multiplayer UNO game for up to 5 players.",
   "requestFramePermissions": []
 }
+"scripts":{
+  "build":"remix vite:build"
+}
+
