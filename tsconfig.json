@@ -1,0 +1,529 @@
+import express from "express";
+import { createServer } from "http";
+import { Server } from "socket.io";
+import { createServer as createViteServer } from "vite";
+import path from "path";
+import { fileURLToPath } from "url";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+type CardColor = "red" | "blue" | "green" | "yellow" | "wild";
+type CardType = "number" | "skip" | "reverse" | "draw2" | "wild" | "wild4";
+
+interface Card {
+  id: string;
+  color: CardColor;
+  value: string | number;
+  type: CardType;
+}
+
+interface Player {
+  id: string;
+  name: string;
+  hand: Card[];
+  isUno: boolean;
+  isCPU?: boolean;
+}
+
+interface GameState {
+  players: Player[];
+  discardPile: Card[];
+  drawPile: Card[];
+  currentPlayerIndex: number;
+  direction: 1 | -1;
+  gameStarted: boolean;
+  winner: Player | null;
+  lastAction: string;
+  hostId: string;
+}
+
+const COLORS: CardColor[] = ["red", "blue", "green", "yellow"];
+const VALUES = [0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, "skip", "skip", "reverse", "reverse", "draw2", "draw2"];
+
+function createDeck(): Card[] {
+  const deck: Card[] = [];
+  let id = 0;
+
+  // Colored cards
+  for (const color of COLORS) {
+    for (const value of VALUES) {
+      deck.push({
+        id: (id++).toString(),
+        color,
+        value,
+        type: typeof value === "number" ? "number" : (value === "skip" ? "skip" : value === "reverse" ? "reverse" : "draw2")
+      });
+    }
+  }
+
+  // Wild cards
+  for (let i = 0; i < 4; i++) {
+    deck.push({ id: (id++).toString(), color: "wild", value: "wild", type: "wild" });
+    deck.push({ id: (id++).toString(), color: "wild", value: "+4", type: "wild4" });
+  }
+
+  return deck;
+}
+
+function shuffle(deck: Card[]): Card[] {
+  for (let i = deck.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [deck[i], deck[j]] = [deck[j], deck[i]];
+  }
+  return deck;
+}
+
+const rooms = new Map<string, GameState>();
+
+function getInitialState(hostId: string): GameState {
+  return {
+    players: [],
+    discardPile: [],
+    drawPile: [],
+    currentPlayerIndex: 0,
+    direction: 1,
+    gameStarted: false,
+    winner: null,
+    lastAction: "Waiting for players...",
+    hostId
+  };
+}
+
+function generateRoomCode(): string {
+  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  let code = "";
+  for (let i = 0; i < 5; i++) {
+    code += chars.charAt(Math.floor(Math.random() * chars.length));
+  }
+  return code;
+}
+
+async function startServer() {
+  const app = express();
+  const httpServer = createServer(app);
+  const io = new Server(httpServer, {
+    cors: {
+      origin: "*",
+    },
+  });
+
+  const PORT = 3000;
+
+  io.on("connection", (socket) => {
+    console.log("User connected:", socket.id);
+    let currentRoom: string | null = null;
+
+    socket.on("join", ({ name, roomCode }: { name: string, roomCode: string }) => {
+      const trimmedName = name.trim();
+      const trimmedRoom = roomCode.trim().toUpperCase();
+      
+      if (!trimmedName || !trimmedRoom) {
+        socket.emit("error", "Name and Room Code are required");
+        return;
+      }
+
+      if (!rooms.has(trimmedRoom)) {
+        rooms.set(trimmedRoom, getInitialState(socket.id));
+      }
+
+      const gameState = rooms.get(trimmedRoom)!;
+
+      if (gameState.gameStarted) {
+        socket.emit("error", "Game already started in this room");
+        return;
+      }
+      if (gameState.players.length >= 5) {
+        socket.emit("error", "Room full");
+        return;
+      }
+      if (gameState.players.some(p => p.name.toLowerCase() === trimmedName.toLowerCase())) {
+        socket.emit("error", "Name already taken in this room");
+        return;
+      }
+
+      const newPlayer: Player = {
+        id: socket.id,
+        name: trimmedName,
+        hand: [],
+        isUno: false
+      };
+
+      gameState.players.push(newPlayer);
+      currentRoom = trimmedRoom;
+      socket.join(trimmedRoom);
+      socket.emit("joinSuccess", { roomCode: trimmedRoom });
+      broadcastState(trimmedRoom);
+    });
+
+    socket.on("createRoom", ({ name }: { name: string }) => {
+      const trimmedName = name.trim();
+      if (!trimmedName) {
+        socket.emit("error", "Name is required");
+        return;
+      }
+
+      let roomCode = generateRoomCode();
+      while (rooms.has(roomCode)) {
+        roomCode = generateRoomCode();
+      }
+
+      rooms.set(roomCode, getInitialState(socket.id));
+      const gameState = rooms.get(roomCode)!;
+      
+      const newPlayer: Player = {
+        id: socket.id,
+        name: trimmedName,
+        hand: [],
+        isUno: false
+      };
+
+      gameState.players.push(newPlayer);
+      currentRoom = roomCode;
+      socket.join(roomCode);
+      socket.emit("joinSuccess", { roomCode });
+      broadcastState(roomCode);
+    });
+
+    socket.on("addCPU", () => {
+      if (!currentRoom) return;
+      const gameState = rooms.get(currentRoom)!;
+      if (gameState.hostId !== socket.id) return;
+      if (gameState.players.length >= 5) return;
+
+      const cpuNames = ["CPU Alpha", "CPU Beta", "CPU Gamma", "CPU Delta"];
+      const name = cpuNames[Math.floor(Math.random() * cpuNames.length)] + " " + (gameState.players.length);
+      
+      const cpuPlayer: Player = {
+        id: "cpu-" + Math.random().toString(36).substr(2, 9),
+        name,
+        hand: [],
+        isUno: false,
+        isCPU: true
+      };
+
+      gameState.players.push(cpuPlayer);
+      broadcastState(currentRoom);
+    });
+
+    socket.on("kickPlayer", (playerId: string) => {
+      if (!currentRoom) return;
+      const gameState = rooms.get(currentRoom)!;
+      if (gameState.hostId !== socket.id) return;
+      if (playerId === socket.id) return;
+
+      const playerToKick = gameState.players.find(p => p.id === playerId);
+      if (playerToKick) {
+        gameState.players = gameState.players.filter(p => p.id !== playerId);
+        if (!playerToKick.isCPU) {
+          io.to(playerId).emit("kicked");
+          const targetSocket = io.sockets.sockets.get(playerId);
+          if (targetSocket) targetSocket.leave(currentRoom);
+        }
+        broadcastState(currentRoom);
+      }
+    });
+
+    socket.on("startGame", () => {
+      if (!currentRoom) return;
+      const gameState = rooms.get(currentRoom)!;
+
+      if (gameState.players.length < 2) {
+        socket.emit("error", "Need at least 2 players to start");
+        return;
+      }
+
+      const deck = shuffle(createDeck());
+      
+      for (const player of gameState.players) {
+        player.hand = deck.splice(0, 7);
+        player.isUno = false;
+      }
+
+      let firstCard = deck.pop()!;
+      while (firstCard.color === "wild") {
+        deck.unshift(firstCard);
+        shuffle(deck);
+        firstCard = deck.pop()!;
+      }
+
+      gameState.drawPile = deck;
+      gameState.discardPile = [firstCard];
+      gameState.gameStarted = true;
+      gameState.currentPlayerIndex = 0;
+      gameState.direction = 1;
+      gameState.winner = null;
+      gameState.lastAction = "Game started!";
+
+      broadcastState(currentRoom);
+    });
+
+    socket.on("playCard", ({ cardId, newColor }: { cardId: string, newColor?: CardColor }) => {
+      if (!currentRoom) return;
+      const gameState = rooms.get(currentRoom)!;
+      const player = gameState.players[gameState.currentPlayerIndex];
+      if (!player || player.id !== socket.id) return;
+
+      const cardIndex = player.hand.findIndex(c => c.id === cardId);
+      if (cardIndex === -1) return;
+
+      const card = player.hand[cardIndex];
+      const topCard = gameState.discardPile[gameState.discardPile.length - 1];
+
+      const isValid = 
+        card.color === "wild" || 
+        card.color === topCard.color || 
+        card.value === topCard.value;
+
+      if (!isValid) {
+        socket.emit("error", "Invalid move");
+        return;
+      }
+
+      player.hand.splice(cardIndex, 1);
+      
+      if (card.color === "wild") {
+        card.color = newColor || "red";
+      }
+
+      gameState.discardPile.push(card);
+      gameState.lastAction = `${player.name} played ${card.color} ${card.value}`;
+
+      if (player.hand.length === 0) {
+        gameState.winner = player;
+        gameState.gameStarted = false;
+        broadcastState(currentRoom);
+        return;
+      }
+
+      if (player.hand.length === 1 && !player.isUno) {
+        gameState.lastAction += `. ${player.name} forgot to say UNO! Draws 2.`;
+        drawCards(gameState, player, 2);
+      }
+      player.isUno = false;
+
+      handleAction(gameState, card);
+      broadcastState(currentRoom);
+
+      // Check for CPU turn
+      checkCPUTurn(currentRoom);
+    });
+
+    socket.on("drawCard", () => {
+      if (!currentRoom) return;
+      const gameState = rooms.get(currentRoom)!;
+      const player = gameState.players[gameState.currentPlayerIndex];
+      if (!player || player.id !== socket.id) return;
+
+      drawCards(gameState, player, 1);
+      gameState.lastAction = `${player.name} drew a card`;
+      
+      nextTurn(gameState);
+      broadcastState(currentRoom);
+
+      // Check for CPU turn
+      checkCPUTurn(currentRoom);
+    });
+
+    socket.on("sayUno", () => {
+      if (!currentRoom) return;
+      const gameState = rooms.get(currentRoom)!;
+      const player = gameState.players.find(p => p.id === socket.id);
+      if (player) {
+        player.isUno = true;
+        gameState.lastAction = `${player.name} said UNO!`;
+        broadcastState(currentRoom);
+      }
+    });
+
+    socket.on("sendMessage", (text: string) => {
+      if (!currentRoom) return;
+      const gameState = rooms.get(currentRoom)!;
+      const player = gameState.players.find(p => p.id === socket.id);
+      if (player && text.trim()) {
+        io.to(currentRoom).emit("chatMessage", {
+          sender: player.name,
+          text: text.trim(),
+          timestamp: Date.now()
+        });
+      }
+    });
+
+    socket.on("disconnect", () => {
+      console.log("User disconnected:", socket.id);
+      if (currentRoom) {
+        const gameState = rooms.get(currentRoom);
+        if (gameState) {
+          const wasHost = gameState.hostId === socket.id;
+          gameState.players = gameState.players.filter(p => p.id !== socket.id);
+          
+          if (gameState.players.filter(p => !p.isCPU).length === 0) {
+            rooms.delete(currentRoom);
+          } else {
+            if (wasHost) {
+              const nextHuman = gameState.players.find(p => !p.isCPU);
+              if (nextHuman) gameState.hostId = nextHuman.id;
+            }
+            if (gameState.currentPlayerIndex >= gameState.players.length) {
+              gameState.currentPlayerIndex = 0;
+            }
+            broadcastState(currentRoom);
+            checkCPUTurn(currentRoom);
+          }
+        }
+      }
+    });
+  });
+
+  async function checkCPUTurn(roomCode: string) {
+    const gameState = rooms.get(roomCode);
+    if (!gameState || !gameState.gameStarted) return;
+
+    const currentPlayer = gameState.players[gameState.currentPlayerIndex];
+    if (currentPlayer && currentPlayer.isCPU) {
+      // Small delay for realism
+      setTimeout(() => {
+        const topCard = gameState.discardPile[gameState.discardPile.length - 1];
+        
+        // Find playable card
+        const playableIndex = currentPlayer.hand.findIndex(c => 
+          c.color === "wild" || c.color === topCard.color || c.value === topCard.value
+        );
+
+        if (playableIndex !== -1) {
+          const card = currentPlayer.hand[playableIndex];
+          currentPlayer.hand.splice(playableIndex, 1);
+          
+          if (card.color === "wild") {
+            const colors: CardColor[] = ["red", "blue", "green", "yellow"];
+            card.color = colors[Math.floor(Math.random() * colors.length)];
+          }
+
+          gameState.discardPile.push(card);
+          gameState.lastAction = `${currentPlayer.name} played ${card.color} ${card.value}`;
+
+          if (currentPlayer.hand.length === 0) {
+            gameState.winner = currentPlayer;
+            gameState.gameStarted = false;
+            broadcastState(roomCode);
+            return;
+          }
+
+          // CPU always says UNO
+          if (currentPlayer.hand.length === 1) {
+            currentPlayer.isUno = true;
+            gameState.lastAction += `. ${currentPlayer.name} said UNO!`;
+          }
+
+          handleAction(gameState, card);
+        } else {
+          // Draw card
+          drawCards(gameState, currentPlayer, 1);
+          gameState.lastAction = `${currentPlayer.name} drew a card`;
+          nextTurn(gameState);
+        }
+
+        broadcastState(roomCode);
+        checkCPUTurn(roomCode);
+      }, 1500);
+    }
+  }
+
+  function drawCards(gameState: GameState, player: Player, count: number) {
+    for (let i = 0; i < count; i++) {
+      if (gameState.drawPile.length === 0) {
+        if (gameState.discardPile.length > 1) {
+          const topCard = gameState.discardPile.pop()!;
+          gameState.drawPile = shuffle([...gameState.discardPile]);
+          gameState.discardPile = [topCard];
+        }
+      }
+      
+      const card = gameState.drawPile.pop();
+      if (card) {
+        player.hand.push(card);
+      }
+    }
+  }
+
+  function handleAction(gameState: GameState, card: Card) {
+    switch (card.type) {
+      case "skip":
+        nextTurn(gameState);
+        nextTurn(gameState);
+        break;
+      case "reverse":
+        if (gameState.players.length === 2) {
+          nextTurn(gameState);
+          nextTurn(gameState);
+        } else {
+          gameState.direction *= -1;
+          nextTurn(gameState);
+        }
+        break;
+      case "draw2":
+        nextTurn(gameState);
+        drawCards(gameState, gameState.players[gameState.currentPlayerIndex], 2);
+        nextTurn(gameState);
+        break;
+      case "wild4":
+        nextTurn(gameState);
+        drawCards(gameState, gameState.players[gameState.currentPlayerIndex], 4);
+        nextTurn(gameState);
+        break;
+      default:
+        nextTurn(gameState);
+        break;
+    }
+  }
+
+  function nextTurn(gameState: GameState) {
+    if (gameState.players.length === 0) return;
+    gameState.currentPlayerIndex = (gameState.currentPlayerIndex + gameState.direction + gameState.players.length) % gameState.players.length;
+  }
+
+  function broadcastState(roomCode: string) {
+    const gameState = rooms.get(roomCode);
+    if (!gameState) return;
+
+    const publicState = {
+      ...gameState,
+      players: gameState.players.map(p => ({
+        ...p,
+        handCount: p.hand.length,
+      })),
+      drawPileCount: gameState.drawPile.length,
+      roomCode
+    };
+
+    // Broadcast public state to everyone in the room
+    io.to(roomCode).emit("gameState", publicState);
+
+    // Send private hand data to each player individually
+    gameState.players.forEach(player => {
+      io.to(player.id).emit("privateUpdate", {
+        myHand: player.hand,
+        myId: player.id
+      });
+    });
+  }
+
+  if (process.env.NODE_ENV !== "production") {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: "spa",
+    });
+    app.use(vite.middlewares);
+  } else {
+    app.use(express.static(path.join(__dirname, "dist")));
+    app.get("*", (req, res) => {
+      res.sendFile(path.join(__dirname, "dist", "index.html"));
+    });
+  }
+
+  httpServer.listen(PORT, "0.0.0.0", () => {
+    console.log(`Server running on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer();

@@ -1,0 +1,5 @@
+{
+  "name": "Local Multiplayer UNO",
+  "description": "A real-time local multiplayer UNO game for up to 5 players.",
+  "requestFramePermissions": []
+}
